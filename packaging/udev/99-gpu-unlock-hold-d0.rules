@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Keep a targeted NVIDIA card in D0 from its coldplug "add" event until a
+# driver binds it. Laptop RTD3 setups often set power/control=auto on "add"
+# (for example 80-nvidia-pm.rules from nvidia-laptop-power-cfg). The unbound
+# card and its PCIe port then runtime-suspend before nvidia loads, and the
+# card comes back with the speed selectors that gpu_unlock set in the
+# initramfs reset. Those rules set "auto" again on "bind", so runtime PM still
+# works once nvidia owns the card. The rule only applies when
+# gpu_unlock.targets= is on the kernel command line; it is named 99- so it
+# runs after them and wins on "add".
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{class}=="0x030000|0x030200", IMPORT{cmdline}="gpu_unlock.targets", TEST=="power/control", ATTR{power/control}="on"

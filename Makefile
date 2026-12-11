@@ -29,7 +29,7 @@ RPMDIR  := $(abspath $(DISTDIR))/rpm
 DEBS    := $(foreach p,dkms firmware,$(DEBDIR)/gpu-unlock-$(p)_$(VERSION)_all.deb)
 
 .PHONY: all dist inputs firmware assets install-dkms install-firmware \
-        install-mkinitcpio install-initramfs-tools install-dracut \
+        install-mkinitcpio install-initramfs-tools install-dracut install-udev \
         install-licenses arch deb rpm install install-arch install-deb install-rpm \
         test-module test-packages
 
@@ -85,6 +85,11 @@ install-initramfs-tools:
 
 install-dracut:
 	install -Dm644 packaging/boot/dracut.conf $(DESTDIR)/usr/lib/dracut/dracut.conf.d/gpu-unlock.conf
+
+# Keep a targeted card in D0 from coldplug until a driver binds it; see the rule.
+install-udev:
+	install -Dm644 packaging/udev/99-gpu-unlock-hold-d0.rules \
+		$(DESTDIR)/usr/lib/udev/rules.d/99-gpu-unlock-hold-d0.rules
 
 install-licenses:
 	install -Dm644 -t $(DESTDIR)$(LICENSEDIR)/$(PKG) $(LICENSES)
