@@ -278,7 +278,8 @@ static void unlock_again(void *data, async_cookie_t cookie)
 	struct pci_dev *pdev = card->device.pdev;
 	bool nvidia;
 
-	if (pm_runtime_status_suspended(&pdev->dev) || pdev->current_state != PCI_D0) {
+	/* The reference keeps the card from runtime-suspending mid-sequence. */
+	if (pm_runtime_get_if_active(&pdev->dev) <= 0) {
 		pci_dbg(pdev, "gpu_unlock: still in D3cold after system resume, deferring to runtime resume\n");
 		put_card(card);
 		return;
@@ -292,26 +293,48 @@ static void unlock_again(void *data, async_cookie_t cookie)
 		pci_info(pdev, "gpu_unlock: not bound to nvidia, left as is after resume\n");
 	mutex_unlock(&card->lock);
 	pci_dev_unlock(pdev);
+	pm_runtime_put(&pdev->dev);
 	put_card(card);
 }
 
 /* Prepare all selected firmware families, then run the ready cards concurrently. */
 static void unlock_cards(async_func_t fn)
 {
+	struct snapshot {
+		struct list_head node;
+		struct card *card;
+	} *entry, *next;
 	struct card *card;
+	LIST_HEAD(snapshot);
 
+	/* async_schedule_domain() can run fn synchronously, and fn takes
+	 * pci_dev_lock(), which the notifier holds before cards_lock: schedule
+	 * only from a snapshot taken without cards_lock held. */
 	mutex_lock(&cards_lock);
-	list_for_each_entry(card, &cards, node)
-		ensure_shared(&card->device);
-	/* Schedule only after all families are prepared so no writer blocks
-	 * behind a running unlock's read lock. */
 	list_for_each_entry(card, &cards, node) {
-		if (shared_ready(&card->device)) {
-			kref_get(&card->ref);
-			async_schedule_domain(fn, card, &unlock_domain);
+		entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+		if (!entry) {
+			pr_err("gpu_unlock: out of memory, some cards left as is\n");
+			break;
 		}
+		kref_get(&card->ref);
+		entry->card = card;
+		list_add_tail(&entry->node, &snapshot);
 	}
 	mutex_unlock(&cards_lock);
+
+	list_for_each_entry(entry, &snapshot, node)
+		ensure_shared(&entry->card->device);
+	/* Schedule only after all families are prepared so no writer blocks
+	 * behind a running unlock's read lock. */
+	list_for_each_entry_safe(entry, next, &snapshot, node) {
+		if (shared_ready(&entry->card->device))
+			async_schedule_domain(fn, entry->card, &unlock_domain);
+		else
+			put_card(entry->card);
+		list_del(&entry->node);
+		kfree(entry);
+	}
 	async_synchronize_full_domain(&unlock_domain);
 }
 
@@ -332,7 +355,11 @@ static int gu_pm_runtime_resume(struct device *dev)
 	if (runtime_unlock && pdev && pci_get_drvdata(pdev)) {
 		card = find_card_get(pdev);
 		if (card) {
-			if (READ_ONCE(card->driver_bound)) {
+			/* Never request firmware from inside a runtime-resume callback:
+			 * if the bundle is not in RAM yet, the bind or system-resume path
+			 * loads it and unlocks the card.
+			 */
+			if (READ_ONCE(card->driver_bound) && shared_ready(&card->device)) {
 				mutex_lock(&card->lock);
 				unlock_card(card, true, "runtime resume");
 				mutex_unlock(&card->lock);
@@ -355,27 +382,36 @@ static void install_pm_hook(struct device_driver *drv)
 		hooked_drv = drv;
 		gu_pm_ops = *orig_pm_ops;
 		gu_pm_ops.runtime_resume = gu_pm_runtime_resume;
-		WRITE_ONCE(drv->pm, &gu_pm_ops);
+		smp_store_release(&drv->pm, &gu_pm_ops);
 	}
 	mutex_unlock(&pm_hook_lock);
 }
 
+static int drain_pm_callbacks(struct device *dev, void *unused)
+{
+	pm_runtime_barrier(dev);
+	return 0;
+}
+
 static void remove_pm_hook(void)
 {
-	bool unhooked = false;
+	struct device_driver *drv;
 
 	mutex_lock(&pm_hook_lock);
-	if (hooked_drv) {
-		if (hooked_drv->pm == &gu_pm_ops)
-			WRITE_ONCE(hooked_drv->pm, orig_pm_ops);
+	drv = hooked_drv;
+	if (drv) {
+		if (drv->pm == &gu_pm_ops)
+			WRITE_ONCE(drv->pm, orig_pm_ops);
 		hooked_drv = NULL;
-		unhooked = true;
 	}
 	mutex_unlock(&pm_hook_lock);
+	if (!drv)
+		return;
 	/* orig_pm_ops stays set so any callback already in gu_pm_runtime_resume()
-	 * still reaches nvidia's handler. */
-	if (unhooked)
-		module_put(THIS_MODULE);
+	 * still reaches nvidia's handler; wait for those to finish before the
+	 * module text can go away. */
+	WARN_ON(driver_for_each_device(drv, NULL, NULL, drain_pm_callbacks));
+	module_put(THIS_MODULE);
 }
 
 static int gpu_unlock_pci_notify(struct notifier_block *nb, unsigned long action, void *data)
@@ -405,28 +441,52 @@ static int gpu_unlock_pci_notify(struct notifier_block *nb, unsigned long action
 		if (dev->driver && !strcmp(dev->driver->name, "nvidia")) {
 			install_pm_hook(dev->driver);
 			if (runtime_unlock) {
-				/* really_probe() caller already holds device_lock(dev). */
-				mutex_lock(&card->lock);
-				if (pdev->current_state != PCI_D0 &&
-				    pdev->current_state != PCI_UNKNOWN)
-					pci_set_power_state(pdev, PCI_D0);
-				unlock_card(card, false, "bind");
-				mutex_unlock(&card->lock);
+				/* really_probe() caller already holds device_lock(dev).
+				 * pdev->driver is not set yet, so the resume cannot re-enter
+				 * the hook; the PM reference pins D0 during the unlock.
+				 */
+				if (!pm_runtime_resume_and_get(&pdev->dev)) {
+					mutex_lock(&card->lock);
+					unlock_card(card, false, "bind");
+					mutex_unlock(&card->lock);
+					pm_runtime_put_noidle(&pdev->dev);
+				}
 			}
-			WRITE_ONCE(card->driver_bound, true);
 		}
 		put_card(card);
+		break;
+
+	case BUS_NOTIFY_BOUND_DRIVER:
+		/* Sent only after a successful probe. */
+		card = find_card_get(pdev);
+		if (card) {
+			if (dev->driver && !strcmp(dev->driver->name, "nvidia"))
+				WRITE_ONCE(card->driver_bound, true);
+			put_card(card);
+		}
 		break;
 
 	case BUS_NOTIFY_UNBIND_DRIVER:
 		card = find_card_get(pdev);
 		if (card) {
-			/* Clear driver_bound before __device_release_driver() calls
-			 * pm_runtime_get_sync(dev) for nv_pci_remove().
+			/* The kernel already did pm_runtime_get_sync() before this
+			 * notification. Clearing driver_bound makes the hook a no-op
+			 * for any runtime resume during nvidia's remove.
 			 */
 			WRITE_ONCE(card->driver_bound, false);
 			put_card(card);
 		}
+		break;
+
+	case BUS_NOTIFY_DRIVER_NOT_BOUND:
+		/* Probe failed: no UNBIND/UNBOUND follows. */
+		card = find_card_get(pdev);
+		if (card) {
+			WRITE_ONCE(card->driver_bound, false);
+			put_card(card);
+		}
+		if (!any_card_bound())
+			remove_pm_hook();
 		break;
 
 	case BUS_NOTIFY_UNBOUND_DRIVER:
@@ -497,6 +557,11 @@ static int __init gpu_unlock_init(void)
 	if (!targets || !*targets)
 		return 0;
 	all = !strcmp(targets, "all");
+	/* Register first so a bind or unbind during enumeration is not missed;
+	 * add_card() de-duplicates. */
+	bus_register_notifier(&pci_bus_type, &pci_nb);
+	register_pm_notifier(&pm_nb);
+	notifiers_registered = true;
 	while ((pdev = next_supported(pdev, &recipe))) {
 		if (!all && !listed(pci_name(pdev)))
 			continue;
@@ -514,9 +579,6 @@ static int __init gpu_unlock_init(void)
 	}
 	if (!all && enumerated)
 		report_unmatched();
-	bus_register_notifier(&pci_bus_type, &pci_nb);
-	register_pm_notifier(&pm_nb);
-	notifiers_registered = true;
 	/* nvidia loads once this returns: every card must be finished by then. */
 	unlock_cards(unlock_one);
 	return 0;
